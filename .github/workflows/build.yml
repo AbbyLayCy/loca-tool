@@ -1,0 +1,14 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        working-directory: loca-tool
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loca-tool-windows
+          path: loca-tool/target/release/loca-tool.exe
