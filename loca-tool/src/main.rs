@@ -66,6 +66,10 @@ enum Cmd {
         /// instead of the Latin fonts that lack them. No font file is replaced.
         #[arg(long = "vi-glyphs")]
         vi_glyphs: bool,
+        /// Diagnostic for --vi-glyphs: `same` = split ranges but keep the same Latin font,
+        /// `regular` = only the Regular variant goes to Noto Serif.
+        #[arg(long = "vi-test")]
+        vi_test: Option<String>,
     },
 }
 
@@ -73,9 +77,9 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Export { game_directory, output, lang } => export(&game_directory, &output, &lang),
         Cmd::FontsExport { game_directory, output } => fonts_export(&game_directory, &output),
-        Cmd::Import { game_directory, input, target, base, fonts, vi_glyphs } => {
+        Cmd::Import { game_directory, input, target, base, fonts, vi_glyphs, vi_test } => {
             let base = base.unwrap_or_else(|| target.clone());
-            import(&game_directory, input.as_deref(), &target, &base, &fonts, vi_glyphs)
+            import(&game_directory, input.as_deref(), &target, &base, &fonts, vi_glyphs, vi_test.as_deref())
         }
     }
 }
@@ -277,7 +281,7 @@ fn fonts_export(dir: &Path, out_dir: &Path) -> Result<()> {
 
 // ---------- import ----------
 
-fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args: &[String], vi_glyphs: bool) -> Result<()> {
+fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args: &[String], vi_glyphs: bool, vi_test: Option<&str>) -> Result<()> {
     if input.is_none() && font_args.is_empty() && !vi_glyphs {
         bail!("nothing to do: give -i <texts.json> and/or --font N=<file>");
     }
@@ -381,7 +385,7 @@ fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args:
     if !new_fonts.is_empty() || vi_glyphs {
         let (font_id, mut res) = load_single(&ctx, FONT_TYPE)?;
         if vi_glyphs {
-            vi_glyph_fix(&mut res)?;
+            vi_glyph_fix(&mut res, vi_test)?;
         }
         for (idx, bytes) in &new_fonts {
             let h = ContentHash::from_data(bytes);
@@ -442,7 +446,7 @@ fn mk_range(template: &Value, a: u64, b: u64) -> Value {
     r
 }
 
-fn vi_glyph_fix(res: &mut Value) -> Result<()> {
+fn vi_glyph_fix(res: &mut Value, test: Option<&str>) -> Result<()> {
     let groups = res
         .as_struct_mut()
         .and_then(|s| s.get_mut("languageGroups"))
@@ -461,7 +465,12 @@ fn vi_glyph_fix(res: &mut Value) -> Result<()> {
         let mut added: Vec<Value> = Vec::new();
         for gs in sets.iter_mut() {
             let Some(fi) = uint_of(gs, "fontIndex") else { continue };
-            let Some(&(_, noto)) = VI_MAP.iter().find(|(h, _)| *h == fi) else { continue };
+            let Some(&(_, mut noto)) = VI_MAP.iter().find(|(h, _)| *h == fi) else { continue };
+            match test {
+                Some("same") => noto = fi,
+                Some("regular") if fi != 0 => continue,
+                _ => {}
+            }
             let ranges = gs
                 .as_struct()
                 .and_then(|s| s.get("ranges"))
@@ -499,7 +508,7 @@ fn vi_glyph_fix(res: &mut Value) -> Result<()> {
         }
         sets.extend(added);
     }
-    if done != 4 {
+    if done != 4 && test != Some("regular") {
         bail!("expected to patch 4 Latin glyph sets, patched {done}");
     }
     println!("Vietnamese glyph routing added (4 glyph sets -> Noto Serif)");
