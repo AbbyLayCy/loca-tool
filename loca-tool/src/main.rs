@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
-use kfc::container::{KFCFile, KFCReader, KFCWriter};
+use kfc::container::{KFCFile, KFCReader, KFCReaderOptions, KFCWriteOptions, KFCWriter};
 use kfc::guid::{ContentHash, ResourceId};
 use kfc::reflection::{LookupKey, TypeRegistry};
 use kfc::resource::value::{ConversionOptions, Value};
@@ -62,6 +62,10 @@ enum Cmd {
         /// Replace UI font number N with a font file: --font 0=C:\fonts\my.ttf (repeatable)
         #[arg(long = "font")]
         fonts: Vec<String>,
+        /// Make Vietnamese letters (ơ ư and ạ ả ấ ầ ể ộ ...) use the game's own Noto Serif fonts
+        /// instead of the Latin fonts that lack them. No font file is replaced.
+        #[arg(long = "vi-glyphs")]
+        vi_glyphs: bool,
     },
 }
 
@@ -69,9 +73,9 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Export { game_directory, output, lang } => export(&game_directory, &output, &lang),
         Cmd::FontsExport { game_directory, output } => fonts_export(&game_directory, &output),
-        Cmd::Import { game_directory, input, target, base, fonts } => {
+        Cmd::Import { game_directory, input, target, base, fonts, vi_glyphs } => {
             let base = base.unwrap_or_else(|| target.clone());
-            import(&game_directory, input.as_deref(), &target, &base, &fonts)
+            import(&game_directory, input.as_deref(), &target, &base, &fonts, vi_glyphs)
         }
     }
 }
@@ -84,12 +88,20 @@ struct Ctx {
     reader: KFCReader,
 }
 
-fn open(dir: &Path, kfc_path: &Path) -> Result<Ctx> {
+/// Opens the game data. If a backup (enshrouded.kfc.bak) exists it is used, because it
+/// describes the ORIGINAL game; the current enshrouded.kfc may already contain our changes.
+fn open(dir: &Path) -> Result<Ctx> {
+    let ext = if dir.join("enshrouded.kfc.bak").exists() { "kfc.bak" } else { "kfc" };
+    let kfc_path = dir.join(format!("{FILE_NAME}.{ext}"));
     let exe = dir.join("enshrouded.exe");
     let registry = TypeRegistry::load_from_executable(&exe)
         .map_err(|e| anyhow!("cannot read types from {}: {e}", exe.display()))?;
-    let kfc = KFCFile::from_path(kfc_path, false)?;
-    let reader = KFCReader::new(dir, FILE_NAME)?;
+    let kfc = KFCFile::from_path(&kfc_path, false)?;
+    let reader = KFCReader::new_with_options(
+        dir,
+        FILE_NAME,
+        KFCReaderOptions { kfc_extension: ext, dat_extension: "dat", resource_extension: "kfc_resources" },
+    )?;
     Ok(Ctx { registry, kfc, reader })
 }
 
@@ -220,7 +232,7 @@ fn magic_ext(b: &[u8]) -> &'static str {
 // ---------- export ----------
 
 fn export(dir: &Path, out: &Path, lang: &str) -> Result<()> {
-    let ctx = open(dir, &dir.join("enshrouded.kfc"))?;
+    let ctx = open(dir)?;
     let (_, collection) = load_single(&ctx, COLLECTION_TYPE)?;
     let data = read_texts(&ctx, &collection, lang)?;
     let tags = data
@@ -244,7 +256,7 @@ fn export(dir: &Path, out: &Path, lang: &str) -> Result<()> {
 }
 
 fn fonts_export(dir: &Path, out_dir: &Path) -> Result<()> {
-    let ctx = open(dir, &dir.join("enshrouded.kfc"))?;
+    let ctx = open(dir)?;
     let (_, mut res) = load_single(&ctx, FONT_TYPE)?;
     std::fs::create_dir_all(out_dir)?;
     let mut i = 0usize;
@@ -265,8 +277,8 @@ fn fonts_export(dir: &Path, out_dir: &Path) -> Result<()> {
 
 // ---------- import ----------
 
-fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args: &[String]) -> Result<()> {
-    if input.is_none() && font_args.is_empty() {
+fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args: &[String], vi_glyphs: bool) -> Result<()> {
+    if input.is_none() && font_args.is_empty() && !vi_glyphs {
         bail!("nothing to do: give -i <texts.json> and/or --font N=<file>");
     }
     let kfc_path = dir.join("enshrouded.kfc");
@@ -296,9 +308,21 @@ fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args:
         new_fonts.push((idx, bytes));
     }
 
-    // Always read from the pristine copy if a backup exists.
-    let source_kfc = if bak_path.exists() { bak_path.clone() } else { kfc_path.clone() };
-    let mut ctx = open(dir, &source_kfc)?;
+    // Always read from the pristine copy if a backup exists (see `open`).
+    let mut ctx = open(dir)?;
+
+    // If the game was updated after the backup was made, the backup is stale: refuse.
+    if bak_path.exists() {
+        let current = KFCFile::from_path(&kfc_path, false)?;
+        if current.game_version() != ctx.kfc.game_version() {
+            bail!(
+                "enshrouded.kfc.bak is from another game version ({} vs {}). \
+                 Delete enshrouded.kfc.bak and enshrouded_NNN.dat files created by this tool, or restore first.",
+                ctx.kfc.game_version(),
+                current.game_version()
+            );
+        }
+    }
 
     let mut contents: Vec<(ContentHash, Vec<u8>)> = Vec::new();
     let mut resources: Vec<(ResourceId, Vec<u8>)> = Vec::new();
@@ -354,8 +378,11 @@ fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args:
         resources.push((coll_id, coll_bytes));
     }
 
-    if !new_fonts.is_empty() {
+    if !new_fonts.is_empty() || vi_glyphs {
         let (font_id, mut res) = load_single(&ctx, FONT_TYPE)?;
+        if vi_glyphs {
+            vi_glyph_fix(&mut res)?;
+        }
         for (idx, bytes) in &new_fonts {
             let h = ContentHash::from_data(bytes);
             set_hash(font_hash_slot(&mut res, *idx)?, &h)?;
@@ -374,7 +401,11 @@ fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args:
 
     let Ctx { registry, mut kfc, reader } = ctx;
     drop(reader);
-    let mut writer = KFCWriter::new_incremental(dir, FILE_NAME, &mut kfc, &registry)?;
+    // Data files created by a previous run of this tool (beyond the original ones) get rewritten.
+    let mut options = KFCWriteOptions::default();
+    options.overwrite_containers = true;
+    options.truncate_containers = true;
+    let mut writer = KFCWriter::new_incremental_with_options(dir, FILE_NAME, &mut kfc, &registry, options)?;
     for (h, b) in &contents {
         writer.write_content(h, b)?;
     }
@@ -384,5 +415,93 @@ fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args:
     writer.finalize().map_err(|e| anyhow!("finalize failed: {e}"))?;
 
     println!("Done. Undo: kfc-parser.exe restore -g \"{}\"", dir.display());
+    Ok(())
+}
+
+
+// ---------- Vietnamese glyph routing ----------
+
+/// Rune ranges the Latin fonts lack: ƠơƯư and the whole Latin Extended Additional block.
+const VI_CUTS: [(u64, u64); 3] = [(416, 417), (431, 432), (7680, 7935)];
+/// Harmonique font index -> Noto Serif font index (same variant).
+const VI_MAP: [(u64, u64); 4] = [(0, 10), (4, 15), (24, 26), (8, 27)];
+
+fn uint_of(v: &Value, key: &str) -> Option<u64> {
+    match v.as_struct()?.get(key)? {
+        Value::UInt(n) => Some(*n),
+        Value::SInt(n) => Some(*n as u64),
+        _ => None,
+    }
+}
+
+fn mk_range(template: &Value, a: u64, b: u64) -> Value {
+    let mut r = template.clone();
+    let st = r.as_struct_mut().unwrap();
+    *st.get_mut("firstRune").unwrap() = Value::UInt(a);
+    *st.get_mut("lastRune").unwrap() = Value::UInt(b);
+    r
+}
+
+fn vi_glyph_fix(res: &mut Value) -> Result<()> {
+    let groups = res
+        .as_struct_mut()
+        .and_then(|s| s.get_mut("languageGroups"))
+        .and_then(|g| g.as_array_mut())
+        .ok_or_else(|| anyhow!("`languageGroups` not found"))?;
+    let mut done = 0;
+    for g in groups.iter_mut() {
+        let st = g.as_struct_mut().ok_or_else(|| anyhow!("group is not a struct"))?;
+        if !matches!(st.get("isDefaultLanguageGroup"), Some(Value::Bool(true))) {
+            continue;
+        }
+        let sets = st
+            .get_mut("glyphSets")
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| anyhow!("`glyphSets` not found"))?;
+        let mut added: Vec<Value> = Vec::new();
+        for gs in sets.iter_mut() {
+            let Some(fi) = uint_of(gs, "fontIndex") else { continue };
+            let Some(&(_, noto)) = VI_MAP.iter().find(|(h, _)| *h == fi) else { continue };
+            let ranges = gs
+                .as_struct()
+                .and_then(|s| s.get("ranges"))
+                .and_then(|r| r.as_array())
+                .ok_or_else(|| anyhow!("`ranges` not found"))?
+                .to_vec();
+            let template = ranges.first().ok_or_else(|| anyhow!("empty ranges"))?.clone();
+            // subtract the cuts from the Latin font's ranges
+            let mut kept: Vec<(u64, u64)> = Vec::new();
+            for r in &ranges {
+                let (mut a, b) = (uint_of(r, "firstRune").unwrap_or(0), uint_of(r, "lastRune").unwrap_or(0));
+                let mut cuts: Vec<(u64, u64)> =
+                    VI_CUTS.iter().copied().filter(|(x, y)| *x >= a && *y <= b).collect();
+                cuts.sort();
+                for (x, y) in cuts {
+                    if x > a {
+                        kept.push((a, x - 1));
+                    }
+                    a = y + 1;
+                }
+                if a <= b {
+                    kept.push((a, b));
+                }
+            }
+            *gs.as_struct_mut().unwrap().get_mut("ranges").unwrap() =
+                Value::Array(kept.iter().map(|&(a, b)| mk_range(&template, a, b)).collect());
+            // new glyph set for the same variant, served by Noto Serif
+            let mut ns = gs.clone();
+            let nst = ns.as_struct_mut().unwrap();
+            *nst.get_mut("fontIndex").unwrap() = Value::UInt(noto);
+            *nst.get_mut("ranges").unwrap() =
+                Value::Array(VI_CUTS.iter().map(|&(a, b)| mk_range(&template, a, b)).collect());
+            added.push(ns);
+            done += 1;
+        }
+        sets.extend(added);
+    }
+    if done != 4 {
+        bail!("expected to patch 4 Latin glyph sets, patched {done}");
+    }
+    println!("Vietnamese glyph routing added (4 glyph sets -> Noto Serif)");
     Ok(())
 }
