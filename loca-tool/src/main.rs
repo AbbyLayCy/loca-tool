@@ -1,11 +1,13 @@
-//! loca-tool: export / import the Enshrouded localization text (LocaTagCollectionResource).
+//! loca-tool: export / import Enshrouded localization text and UI fonts.
 //!
 //!   loca-tool export -g <game dir> -o texts_en.json [--lang En_Us]
-//!   loca-tool import -g <game dir> -i texts_vi.json [--target En_Us]
+//!   loca-tool fonts-export -g <game dir> -o <out dir>
+//!   loca-tool import -g <game dir> [-i texts_vi.json --target En_Us] [--font 0=a.ttf --font 4=b.ttf]
 //!
-//! `import` backs up enshrouded.kfc to enshrouded.kfc.bak first (same convention as
-//! kfc-parser). Undo with: kfc-parser.exe restore -g <game dir>
+//! `import` ALWAYS rebuilds from the pristine enshrouded.kfc.bak, so give every change
+//! (texts AND fonts) in the same command. Undo: kfc-parser.exe restore -g <game dir>
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,6 +20,7 @@ use kfc::resource::value::{ConversionOptions, Value};
 const FILE_NAME: &str = "enshrouded";
 const COLLECTION_TYPE: &str = "keen::LocaTagCollectionResource";
 const DATA_TYPE: &str = "keen::LocaTagCollectionResourceData";
+const FONT_TYPE: &str = "keen::UiFontResource";
 
 #[derive(Parser)]
 struct Cli {
@@ -27,7 +30,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Write all texts of one language to a JSON file ([{"id":..,"text":..}, ...]).
+    /// Write all texts of one language to a JSON file.
     Export {
         #[arg(short, long)]
         game_directory: PathBuf,
@@ -36,38 +39,90 @@ enum Cmd {
         #[arg(long, default_value = "En_Us")]
         lang: String,
     },
-    /// Replace the texts of one language with the texts from a JSON file.
-    Import {
+    /// Write every UI font file of the game into a folder.
+    FontsExport {
         #[arg(short, long)]
         game_directory: PathBuf,
         #[arg(short, long)]
-        input: PathBuf,
+        output: PathBuf,
+    },
+    /// Replace texts of one language and/or UI fonts.
+    Import {
+        #[arg(short, long)]
+        game_directory: PathBuf,
+        /// JSON with [{"id":..,"text":..}, ...]
+        #[arg(short, long)]
+        input: Option<PathBuf>,
         /// The game language whose texts get replaced (select this language in-game).
         #[arg(long, default_value = "En_Us")]
         target: String,
-        /// Language whose structure/argument data is used as the base (default: same as target).
+        /// Language used as base for texts not in the input (default: same as target).
         #[arg(long)]
         base: Option<String>,
+        /// Replace UI font number N with a font file: --font 0=C:\fonts\my.ttf (repeatable)
+        #[arg(long = "font")]
+        fonts: Vec<String>,
     },
 }
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Export { game_directory, output, lang } => export(&game_directory, &output, &lang),
-        Cmd::Import { game_directory, input, target, base } => {
+        Cmd::FontsExport { game_directory, output } => fonts_export(&game_directory, &output),
+        Cmd::Import { game_directory, input, target, base, fonts } => {
             let base = base.unwrap_or_else(|| target.clone());
-            import(&game_directory, &input, &target, &base)
+            import(&game_directory, input.as_deref(), &target, &base, &fonts)
         }
     }
 }
 
-// ---------- helpers ----------
+// ---------- context ----------
 
-fn load_registry(dir: &Path) -> Result<TypeRegistry> {
-    let exe = dir.join("enshrouded.exe");
-    TypeRegistry::load_from_executable(&exe)
-        .map_err(|e| anyhow!("cannot read types from {}: {e}", exe.display()))
+struct Ctx {
+    registry: TypeRegistry,
+    kfc: KFCFile,
+    reader: KFCReader,
 }
+
+fn open(dir: &Path, kfc_path: &Path) -> Result<Ctx> {
+    let exe = dir.join("enshrouded.exe");
+    let registry = TypeRegistry::load_from_executable(&exe)
+        .map_err(|e| anyhow!("cannot read types from {}: {e}", exe.display()))?;
+    let kfc = KFCFile::from_path(kfc_path, false)?;
+    let reader = KFCReader::new(dir, FILE_NAME)?;
+    Ok(Ctx { registry, kfc, reader })
+}
+
+/// Reads the single resource of the given type.
+fn load_single(ctx: &Ctx, type_name: &str) -> Result<(ResourceId, Value)> {
+    let ty = ctx
+        .registry
+        .get_by_name(LookupKey::Qualified(type_name))
+        .ok_or_else(|| anyhow!("type {type_name} not in registry"))?;
+    let ids: Vec<ResourceId> = ctx.kfc.resources_by_type(ty.qualified_hash).copied().collect();
+    let id = match ids.as_slice() {
+        [one] => *one,
+        other => bail!("expected exactly 1 {type_name}, found {}", other.len()),
+    };
+    let mut cursor = ctx.reader.new_cursor()?;
+    let mut buf = Vec::new();
+    if !cursor.read_resource_into(&id, &mut buf)? {
+        bail!("resource {type_name} unreadable");
+    }
+    let value = Value::from_bytes_with_options(&ctx.registry, ty, &buf, ConversionOptions::HUMAN_READABLE)?;
+    Ok((id, value))
+}
+
+fn read_content(ctx: &Ctx, hash: &ContentHash) -> Result<Vec<u8>> {
+    let mut cursor = ctx.reader.new_cursor()?;
+    let mut buf = Vec::new();
+    if !cursor.read_content_into(hash, &mut buf)? {
+        bail!("content {hash} not found in the game files");
+    }
+    Ok(buf)
+}
+
+// ---------- value helpers ----------
 
 fn get_u32(v: &Value, key: &str) -> Result<u32> {
     v.as_struct()
@@ -78,12 +133,7 @@ fn get_u32(v: &Value, key: &str) -> Result<u32> {
 }
 
 fn hash_from_value(v: &Value) -> Result<ContentHash> {
-    Ok(ContentHash::new(
-        get_u32(v, "size")?,
-        get_u32(v, "hash0")?,
-        get_u32(v, "hash1")?,
-        get_u32(v, "hash2")?,
-    ))
+    Ok(ContentHash::new(get_u32(v, "size")?, get_u32(v, "hash0")?, get_u32(v, "hash1")?, get_u32(v, "hash2")?))
 }
 
 fn set_hash(v: &mut Value, h: &ContentHash) -> Result<()> {
@@ -94,7 +144,6 @@ fn set_hash(v: &mut Value, h: &ContentHash) -> Result<()> {
     Ok(())
 }
 
-/// Index of the entry in `languages` whose `language` equals `lang`.
 fn find_language(collection: &Value, lang: &str) -> Result<usize> {
     let langs = collection
         .as_struct()
@@ -124,73 +173,61 @@ fn tag_id(tag: &Value) -> Result<u32> {
         .ok_or_else(|| anyhow!("tag without id.value"))
 }
 
-struct Loaded {
-    registry: TypeRegistry,
-    kfc: KFCFile,
-    collection_id: ResourceId,
-    collection: Value,
-}
-
-fn load_collection(dir: &Path, kfc_path: &Path) -> Result<(Loaded, KFCReader)> {
-    let registry = load_registry(dir)?;
-    let kfc = KFCFile::from_path(kfc_path, false)?;
-    let ty = registry
-        .get_by_name(LookupKey::Qualified(COLLECTION_TYPE))
-        .ok_or_else(|| anyhow!("type {COLLECTION_TYPE} not in registry"))?;
-
-    let ids: Vec<ResourceId> = kfc.resources_by_type(ty.qualified_hash).copied().collect();
-    let collection_id = match ids.as_slice() {
-        [one] => *one,
-        other => bail!("expected exactly 1 {COLLECTION_TYPE}, found {}", other.len()),
-    };
-
-    let reader = KFCReader::new(dir, FILE_NAME)?;
-    let mut cursor = reader.new_cursor()?;
-    let mut buf = Vec::new();
-    if !cursor.read_resource_into(&collection_id, &mut buf)? {
-        bail!("collection resource unreadable");
-    }
-    let collection = Value::from_bytes_with_options(&registry, ty, &buf, ConversionOptions::HUMAN_READABLE)?;
-    drop(cursor);
-    Ok((Loaded { registry, kfc, collection_id, collection }, reader))
-}
-
-fn read_texts(l: &Loaded, reader: &KFCReader, lang: &str) -> Result<(ContentHash, Value)> {
-    let idx = find_language(&l.collection, lang)?;
-    let entry = &l.collection.as_struct().unwrap()["languages"].as_array().unwrap()[idx];
+fn read_texts(ctx: &Ctx, collection: &Value, lang: &str) -> Result<Value> {
+    let idx = find_language(collection, lang)?;
+    let entry = &collection.as_struct().unwrap()["languages"].as_array().unwrap()[idx];
     let hash_val = entry
         .as_struct()
         .and_then(|s| s.get("data"))
         .and_then(|d| d.as_struct())
         .and_then(|d| d.get("hash"))
         .ok_or_else(|| anyhow!("languages[{idx}].data.hash missing"))?;
-    let hash = hash_from_value(hash_val)?;
-
-    let mut cursor = reader.new_cursor()?;
-    let mut buf = Vec::new();
-    if !cursor.read_content_into(&hash, &mut buf)? {
-        bail!("content {hash} for `{lang}` not found in the game files");
-    }
-    let ty = l
+    let bytes = read_content(ctx, &hash_from_value(hash_val)?)?;
+    let ty = ctx
         .registry
         .get_by_name(LookupKey::Qualified(DATA_TYPE))
         .ok_or_else(|| anyhow!("type {DATA_TYPE} not in registry"))?;
-    let data = Value::from_bytes_with_options(&l.registry, ty, &buf, ConversionOptions::HUMAN_READABLE)?;
-    Ok((hash, data))
+    Ok(Value::from_bytes_with_options(&ctx.registry, ty, &bytes, ConversionOptions::HUMAN_READABLE)?)
+}
+
+fn font_hash_slot(font_res: &mut Value, idx: usize) -> Result<&mut Value> {
+    let fonts = font_res
+        .as_struct_mut()
+        .and_then(|s| s.get_mut("fonts"))
+        .and_then(|f| f.as_array_mut())
+        .ok_or_else(|| anyhow!("`fonts` array not found"))?;
+    let n = fonts.len();
+    fonts
+        .get_mut(idx)
+        .and_then(|f| f.as_struct_mut())
+        .and_then(|f| f.get_mut("fontFileData"))
+        .and_then(|d| d.as_struct_mut())
+        .and_then(|d| d.get_mut("hash"))
+        .ok_or_else(|| anyhow!("font {idx} not found (game has {n} fonts, numbered from 0)"))
+}
+
+fn magic_ext(b: &[u8]) -> &'static str {
+    match b.get(0..4) {
+        Some([0, 1, 0, 0]) | Some(b"true") => "ttf",
+        Some(b"OTTO") => "otf",
+        Some(b"ttcf") => "ttc",
+        Some(b"wOFF") => "woff",
+        Some(b"wOF2") => "woff2",
+        _ => "bin",
+    }
 }
 
 // ---------- export ----------
 
 fn export(dir: &Path, out: &Path, lang: &str) -> Result<()> {
-    let kfc_path = dir.join("enshrouded.kfc");
-    let (l, reader) = load_collection(dir, &kfc_path)?;
-    let (_, data) = read_texts(&l, &reader, lang)?;
+    let ctx = open(dir, &dir.join("enshrouded.kfc"))?;
+    let (_, collection) = load_single(&ctx, COLLECTION_TYPE)?;
+    let data = read_texts(&ctx, &collection, lang)?;
     let tags = data
         .as_struct()
         .and_then(|s| s.get("tags"))
         .and_then(|t| t.as_array())
         .ok_or_else(|| anyhow!("`tags` array not found in data"))?;
-
     let mut rows = Vec::with_capacity(tags.len());
     for tag in tags {
         let text = tag
@@ -206,95 +243,146 @@ fn export(dir: &Path, out: &Path, lang: &str) -> Result<()> {
     Ok(())
 }
 
+fn fonts_export(dir: &Path, out_dir: &Path) -> Result<()> {
+    let ctx = open(dir, &dir.join("enshrouded.kfc"))?;
+    let (_, mut res) = load_single(&ctx, FONT_TYPE)?;
+    std::fs::create_dir_all(out_dir)?;
+    let mut i = 0usize;
+    loop {
+        let hash = match font_hash_slot(&mut res, i) {
+            Ok(v) => hash_from_value(v)?,
+            Err(_) => break,
+        };
+        let bytes = read_content(&ctx, &hash)?;
+        let name = format!("font_{i:02}_{}bytes.{}", bytes.len(), magic_ext(&bytes));
+        std::fs::write(out_dir.join(&name), &bytes)?;
+        println!("{name}");
+        i += 1;
+    }
+    println!("Exported {i} fonts to {}", out_dir.display());
+    Ok(())
+}
+
 // ---------- import ----------
 
-fn import(dir: &Path, input: &Path, target: &str, base: &str) -> Result<()> {
+fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args: &[String]) -> Result<()> {
+    if input.is_none() && font_args.is_empty() {
+        bail!("nothing to do: give -i <texts.json> and/or --font N=<file>");
+    }
     let kfc_path = dir.join("enshrouded.kfc");
     let bak_path = dir.join("enshrouded.kfc.bak");
 
-    // Read the new texts first, so a bad file aborts before anything is touched.
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_str(&std::fs::read_to_string(input).context("cannot read input json")?)?;
-    let mut new_text = std::collections::HashMap::new();
-    for r in &rows {
-        let id = r["id"].as_u64().ok_or_else(|| anyhow!("row without numeric id"))? as u32;
-        let text = r["text"].as_str().ok_or_else(|| anyhow!("row {id} without text"))?;
-        new_text.insert(id, text.to_string());
+    // Read everything the user supplied first, so a mistake aborts before anything is touched.
+    let mut new_text: Option<HashMap<u32, String>> = None;
+    if let Some(input) = input {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(input).context("cannot read input json")?)?;
+        let mut m = HashMap::new();
+        for r in &rows {
+            let id = r["id"].as_u64().ok_or_else(|| anyhow!("row without numeric id"))? as u32;
+            let text = r["text"].as_str().ok_or_else(|| anyhow!("row {id} without text"))?;
+            m.insert(id, text.to_string());
+        }
+        new_text = Some(m);
+    }
+    let mut new_fonts: Vec<(usize, Vec<u8>)> = Vec::new();
+    for a in font_args {
+        let (n, path) = a.split_once('=').ok_or_else(|| anyhow!("--font must look like 0=C:\\path\\font.ttf"))?;
+        let idx: usize = n.trim().parse().context("font number must be an integer")?;
+        let bytes = std::fs::read(path.trim()).with_context(|| format!("cannot read font file {path}"))?;
+        if !matches!(magic_ext(&bytes), "ttf" | "otf" | "ttc") {
+            bail!("{path} is not a TTF/OTF font file");
+        }
+        new_fonts.push((idx, bytes));
     }
 
     // Always read from the pristine copy if a backup exists.
     let source_kfc = if bak_path.exists() { bak_path.clone() } else { kfc_path.clone() };
-    let (mut l, reader) = load_collection_from(dir, &source_kfc)?;
+    let mut ctx = open(dir, &source_kfc)?;
 
-    let (_, mut data) = read_texts(&l, &reader, base)?;
-    let mut replaced = 0usize;
-    let mut kept = 0usize;
-    {
-        let tags = data
-            .as_struct_mut()
-            .and_then(|s| s.get_mut("tags"))
-            .and_then(|t| t.as_array_mut())
-            .ok_or_else(|| anyhow!("`tags` not found"))?;
-        for tag in tags.iter_mut() {
-            let id = tag_id(tag)?;
-            match new_text.get(&id) {
-                Some(t) => {
-                    *tag.as_struct_mut().unwrap().get_mut("text").ok_or_else(|| anyhow!("tag without text"))? =
-                        Value::String(t.clone());
-                    replaced += 1;
+    let mut contents: Vec<(ContentHash, Vec<u8>)> = Vec::new();
+    let mut resources: Vec<(ResourceId, Vec<u8>)> = Vec::new();
+
+    if let Some(new_text) = &new_text {
+        let (coll_id, mut collection) = load_single(&ctx, COLLECTION_TYPE)?;
+        let mut data = read_texts(&ctx, &collection, base)?;
+        let (mut replaced, mut kept) = (0usize, 0usize);
+        {
+            let tags = data
+                .as_struct_mut()
+                .and_then(|s| s.get_mut("tags"))
+                .and_then(|t| t.as_array_mut())
+                .ok_or_else(|| anyhow!("`tags` not found"))?;
+            for tag in tags.iter_mut() {
+                let id = tag_id(tag)?;
+                match new_text.get(&id) {
+                    Some(t) => {
+                        *tag.as_struct_mut()
+                            .unwrap()
+                            .get_mut("text")
+                            .ok_or_else(|| anyhow!("tag without text"))? = Value::String(t.clone());
+                        replaced += 1;
+                    }
+                    None => kept += 1,
                 }
-                None => kept += 1,
             }
         }
-    }
-    println!("{replaced} texts replaced, {kept} left as original English.");
+        println!("{replaced} texts replaced, {kept} left as original English.");
 
-    let data_ty = l
-        .registry
-        .get_by_name(LookupKey::Qualified(DATA_TYPE))
-        .ok_or_else(|| anyhow!("type {DATA_TYPE} missing"))?;
-    let new_bytes = data.to_bytes(&l.registry, data_ty)?;
-    let new_hash = ContentHash::from_data(&new_bytes);
+        let data_ty = ctx.registry.get_by_name(LookupKey::Qualified(DATA_TYPE)).ok_or_else(|| anyhow!("{DATA_TYPE} missing"))?;
+        let new_bytes = data.to_bytes(&ctx.registry, data_ty)?;
+        let new_hash = ContentHash::from_data(&new_bytes);
 
-    // Point `target` at the new content.
-    let idx = find_language(&l.collection, target)?;
-    {
-        let langs = l
-            .collection
-            .as_struct_mut()
-            .and_then(|s| s.get_mut("languages"))
-            .and_then(|v| v.as_array_mut())
-            .unwrap();
-        let hash_val = langs[idx]
-            .as_struct_mut()
-            .and_then(|s| s.get_mut("data"))
-            .and_then(|d| d.as_struct_mut())
-            .and_then(|d| d.get_mut("hash"))
-            .ok_or_else(|| anyhow!("target hash field missing"))?;
-        set_hash(hash_val, &new_hash)?;
+        let idx = find_language(&collection, target)?;
+        {
+            let langs = collection
+                .as_struct_mut()
+                .and_then(|s| s.get_mut("languages"))
+                .and_then(|v| v.as_array_mut())
+                .unwrap();
+            let hv = langs[idx]
+                .as_struct_mut()
+                .and_then(|s| s.get_mut("data"))
+                .and_then(|d| d.as_struct_mut())
+                .and_then(|d| d.get_mut("hash"))
+                .ok_or_else(|| anyhow!("target hash field missing"))?;
+            set_hash(hv, &new_hash)?;
+        }
+        let coll_ty = ctx.registry.get_by_name(LookupKey::Qualified(COLLECTION_TYPE)).ok_or_else(|| anyhow!("collection type missing"))?;
+        let coll_bytes = collection.to_bytes(&ctx.registry, coll_ty)?;
+        contents.push((new_hash, new_bytes));
+        resources.push((coll_id, coll_bytes));
     }
-    let coll_ty = l
-        .registry
-        .get_by_name(LookupKey::Qualified(COLLECTION_TYPE))
-        .ok_or_else(|| anyhow!("collection type missing"))?;
-    let coll_bytes = l.collection.to_bytes(&l.registry, coll_ty)?;
+
+    if !new_fonts.is_empty() {
+        let (font_id, mut res) = load_single(&ctx, FONT_TYPE)?;
+        for (idx, bytes) in &new_fonts {
+            let h = ContentHash::from_data(bytes);
+            set_hash(font_hash_slot(&mut res, *idx)?, &h)?;
+            println!("font {idx} replaced ({} bytes)", bytes.len());
+            contents.push((h, bytes.clone()));
+        }
+        let ty = ctx.registry.get_by_name(LookupKey::Qualified(FONT_TYPE)).ok_or_else(|| anyhow!("font type missing"))?;
+        resources.push((font_id, res.to_bytes(&ctx.registry, ty)?));
+    }
 
     // Backup (only once), then write incrementally against the pristine file.
     if !bak_path.exists() {
         std::fs::copy(&kfc_path, &bak_path).context("cannot create enshrouded.kfc.bak")?;
         println!("Backup created: {}", bak_path.display());
     }
-    drop(reader);
 
-    let mut writer = KFCWriter::new_incremental(dir, FILE_NAME, &mut l.kfc, &l.registry)?;
-    writer.write_content(&new_hash, &new_bytes)?;
-    writer.write_resource(&l.collection_id, &coll_bytes)?;
+    let Ctx { registry, mut kfc, reader } = ctx;
+    drop(reader);
+    let mut writer = KFCWriter::new_incremental(dir, FILE_NAME, &mut kfc, &registry)?;
+    for (h, b) in &contents {
+        writer.write_content(h, b)?;
+    }
+    for (id, b) in &resources {
+        writer.write_resource(id, b)?;
+    }
     writer.finalize().map_err(|e| anyhow!("finalize failed: {e}"))?;
 
-    println!("Done. In game, choose the language `{target}`. Undo: kfc-parser.exe restore -g \"{}\"", dir.display());
+    println!("Done. Undo: kfc-parser.exe restore -g \"{}\"", dir.display());
     Ok(())
-}
-
-fn load_collection_from(dir: &Path, kfc_path: &Path) -> Result<(Loaded, KFCReader)> {
-    load_collection(dir, kfc_path)
 }
