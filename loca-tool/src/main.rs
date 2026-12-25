@@ -291,13 +291,33 @@ fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args:
     // Read everything the user supplied first, so a mistake aborts before anything is touched.
     let mut new_text: Option<HashMap<u32, String>> = None;
     if let Some(input) = input {
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_str(&std::fs::read_to_string(input).context("cannot read input json")?)?;
+        let mut files: Vec<PathBuf> = Vec::new();
+        if input.is_dir() {
+            for e in std::fs::read_dir(input).context("cannot read input folder")? {
+                let p = e?.path();
+                if p.extension().map(|x| x.eq_ignore_ascii_case("json")).unwrap_or(false) {
+                    files.push(p);
+                }
+            }
+            files.sort();
+            if files.is_empty() {
+                bail!("no .json files in folder {}", input.display());
+            }
+        } else {
+            files.push(input.to_path_buf());
+        }
         let mut m = HashMap::new();
-        for r in &rows {
-            let id = r["id"].as_u64().ok_or_else(|| anyhow!("row without numeric id"))? as u32;
-            let text = r["text"].as_str().ok_or_else(|| anyhow!("row {id} without text"))?;
-            m.insert(id, text.to_string());
+        for f in &files {
+            let rows: Vec<serde_json::Value> = serde_json::from_str(
+                std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?.trim_start_matches('\u{feff}'),
+            )
+            .with_context(|| format!("{} is not a valid JSON list", f.display()))?;
+            for r in &rows {
+                let id = r["id"].as_u64().ok_or_else(|| anyhow!("{}: row without numeric id", f.display()))? as u32;
+                let text = r["text"].as_str().ok_or_else(|| anyhow!("{}: row {id} without text", f.display()))?;
+                m.insert(id, text.to_string()); // later files win
+            }
+            println!("read {} ({} rows)", f.display(), rows.len());
         }
         new_text = Some(m);
     }
@@ -335,6 +355,7 @@ fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args:
         let (coll_id, mut collection) = load_single(&ctx, COLLECTION_TYPE)?;
         let mut data = read_texts(&ctx, &collection, base)?;
         let (mut replaced, mut kept) = (0usize, 0usize);
+        let mut warnings: Vec<String> = Vec::new();
         {
             let tags = data
                 .as_struct_mut()
@@ -345,6 +366,11 @@ fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args:
                 let id = tag_id(tag)?;
                 match new_text.get(&id) {
                     Some(t) => {
+                        if let Some(old) = tag.as_struct().and_then(|st| st.get("text")).and_then(|v| v.as_string()) {
+                            if markup_sig(old) != markup_sig(t) {
+                                warnings.push(format!("{id}: markup differs from English | EN: {} | VI: {}", old.replace('\n', "\\n"), t.replace('\n', "\\n")));
+                            }
+                        }
                         *tag.as_struct_mut()
                             .unwrap()
                             .get_mut("text")
@@ -356,6 +382,11 @@ fn import(dir: &Path, input: Option<&Path>, target: &str, base: &str, font_args:
             }
         }
         println!("{replaced} texts replaced, {kept} left as original English.");
+        if !warnings.is_empty() {
+            let log = dir.join("import_warnings.txt");
+            std::fs::write(&log, warnings.join("\n")).ok();
+            println!("WARNING: {} texts have different tags (<b>, %k ...) than English; see {}", warnings.len(), log.display());
+        }
 
         let data_ty = ctx.registry.get_by_name(LookupKey::Qualified(DATA_TYPE)).ok_or_else(|| anyhow!("{DATA_TYPE} missing"))?;
         let new_bytes = data.to_bytes(&ctx.registry, data_ty)?;
@@ -513,4 +544,42 @@ fn vi_glyph_fix(res: &mut Value, test: Option<&str>) -> Result<()> {
     }
     println!("Vietnamese glyph routing added (4 glyph sets -> Noto Serif)");
     Ok(())
+}
+
+
+/// Sorted list of markup tokens (<...>, %k.., {..}) so that a translation can be compared with its English original.
+fn markup_sig(t: &str) -> Vec<String> {
+    let c: Vec<char> = t.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '<' => {
+                if let Some(j) = c[i..].iter().position(|&x| x == '>') {
+                    out.push(c[i..=i + j].iter().collect());
+                    i += j;
+                }
+            }
+            '{' => {
+                if let Some(j) = c[i..].iter().position(|&x| x == '}') {
+                    out.push(c[i..=i + j].iter().collect());
+                    i += j;
+                }
+            }
+            '%' => {
+                let mut j = i + 1;
+                while j < c.len() && c[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    out.push(c[i..j].iter().collect());
+                    i = j - 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.sort();
+    out
 }
